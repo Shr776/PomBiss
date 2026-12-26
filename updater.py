@@ -1,61 +1,74 @@
 # -*- coding: utf-8 -*-
 """
-PomBiss Updater Module v3.1
-- Uses Console screen to show installation progress live
-- Runs installer via wget | sh (like RaedQuickSignal)
-- Creates marker file /tmp/pombiss_from_plugin so installer knows source
-- After installer finishes, restarts Enigma2 via TryQuitMainloop
-- v2.4: Bump version for M3U + Auto-cleanup + Picon support
+PomBiss Updater Module v10.0
+- Non-blocking background version check (Zero UI freeze)
+- Full Python 2.7 & Python 3.x compatibility
+- Safe single-execution Console callback + clean TryQuitMainloop restart
 """
-
+from __future__ import print_function
 import os
 import ssl
+import threading
 
 try:
-    import urllib.request
-except:
-    import urllib2 as urllib
+    from urllib.request import Request, urlopen
+except ImportError:
+    from urllib2 import Request, urlopen
 
 from Screens.MessageBox import MessageBox
 from Screens.Console import Console
 from Screens.Standby import TryQuitMainloop
 from enigma import eTimer
 
-
-PLUGIN_VERSION = "3.1"
-
+PLUGIN_VERSION = "10.0"
 VERSION_URL = "https://raw.githubusercontent.com/Shr776/PomBiss/main/version.txt"
 INSTALLER_URL = "https://raw.githubusercontent.com/Shr776/PomBiss/main/installer.sh"
-
 PLUGIN_PATH = "/usr/lib/enigma2/python/Plugins/Extensions/PomBiss"
-
 RESTART_FLAG = "/tmp/pombiss_need_restart"
 FROM_PLUGIN_FLAG = "/tmp/pombiss_from_plugin"
 
 _active_timers = []
 
 
+def _start_timer(timer, ms, single_shot, callback):
+    try:
+        timer.timeout.connect(callback)
+    except AttributeError:
+        timer.callback.append(callback)
+    _active_timers.append(timer)
+    timer.start(ms, single_shot)
+
+
 def log_debug(msg):
     try:
         with open("/tmp/PomBiss_Update.log", "a") as f:
             f.write("[Updater] %s\n" % msg)
-    except:
+    except Exception:
         pass
 
 
-def _fetch_url(url, timeout=10):
+def _fetch_url(url, timeout=8):
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "PomBiss"})
-        context = ssl.create_default_context()
-        context.check_hostname = False
-        context.verify_mode = ssl.CERT_NONE
-
-        try:
-            response = urllib.request.urlopen(req, timeout=timeout, context=context)
-        except TypeError:
-            response = urllib.request.urlopen(req, timeout=timeout)
-
-        return response.read().decode("utf-8", "ignore").strip()
+        req = Request(url, headers={"User-Agent": "PomBiss-Updater/%s" % PLUGIN_VERSION})
+        ctx = None
+        if hasattr(ssl, "create_default_context"):
+            try:
+                ctx = ssl.create_default_context()
+                ctx.check_hostname = False
+                ctx.verify_mode = ssl.CERT_NONE
+            except Exception:
+                ctx = None
+        if ctx is not None:
+            try:
+                response = urlopen(req, timeout=timeout, context=ctx)
+            except TypeError:
+                response = urlopen(req, timeout=timeout)
+        else:
+            response = urlopen(req, timeout=timeout)
+        raw = response.read()
+        if isinstance(raw, bytes):
+            return raw.decode("utf-8", "ignore").strip()
+        return str(raw).strip()
     except Exception as e:
         log_debug("fetch error [%s]: %s" % (url, str(e)))
         return None
@@ -63,14 +76,14 @@ def _fetch_url(url, timeout=10):
 
 def _is_newer(latest, current):
     try:
-        l = [int(x) for x in str(latest).split(".")]
-        c = [int(x) for x in str(current).split(".")]
-        while len(l) < len(c):
-            l.append(0)
-        while len(c) < len(l):
-            c.append(0)
-        return l > c
-    except:
+        l_parts = [int(x) for x in str(latest).strip().lstrip("vV").split(".")]
+        c_parts = [int(x) for x in str(current).strip().lstrip("vV").split(".")]
+        while len(l_parts) < len(c_parts):
+            l_parts.append(0)
+        while len(c_parts) < len(l_parts):
+            c_parts.append(0)
+        return l_parts > c_parts
+    except Exception:
         return False
 
 
@@ -79,35 +92,59 @@ def get_version():
 
 
 def check_for_update(session, silent_if_no_update=True, on_no_update=None):
+    """Non-blocking update check; runs network request on worker thread."""
     log_debug("=== checking for update (current=%s) ===" % PLUGIN_VERSION)
+    state = {"done": False, "latest": None}
 
-    latest = _fetch_url(VERSION_URL)
+    def worker():
+        state["latest"] = _fetch_url(VERSION_URL, timeout=7)
+        state["done"] = True
 
-    if latest is None:
+    t_thread = threading.Thread(target=worker)
+    t_thread.daemon = True
+    t_thread.start()
+
+    poll_timer = eTimer()
+
+    def poll():
+        if not state["done"]:
+            return
+        try:
+            poll_timer.stop()
+        except Exception:
+            pass
+        if poll_timer in _active_timers:
+            _active_timers.remove(poll_timer)
+        _handle_version_result(session, state["latest"], silent_if_no_update, on_no_update)
+
+    _start_timer(poll_timer, 150, False, poll)
+
+
+def _handle_version_result(session, latest, silent_if_no_update, on_no_update):
+    if not latest:
         log_debug("cannot fetch version.txt")
         if not silent_if_no_update:
             session.open(
                 MessageBox,
-                "\u274C Cannot check for updates.\n\n"
-                "Please check your internet connection.",
-                MessageBox.TYPE_ERROR, timeout=8
+                "Cannot check for updates.\n\nPlease check your internet connection.",
+                MessageBox.TYPE_ERROR,
+                timeout=6
             )
         elif on_no_update:
             on_no_update()
         return
 
-    latest = latest.strip().replace("\r", "").replace("\n", "")
+    latest = latest.strip().splitlines()[0].strip()
     log_debug("latest version: %s" % latest)
 
     if _is_newer(latest, PLUGIN_VERSION):
         log_debug("NEW VERSION: %s -> %s" % (PLUGIN_VERSION, latest))
-
         msg = (
-            "\U0001F504 New version available!\n\n"
-            "Current: %s\n"
-            "Latest:  %s\n\n"
+            "New PomBiss version available!\n\n"
+            "Current version:  %s\n"
+            "Latest version:   %s\n\n"
             "Do you want to update now?\n\n"
-            "\u26A0 Enigma2 will restart after the update."
+            "Note: Enigma2 will restart after installation."
         ) % (PLUGIN_VERSION, latest)
 
         def cb(answer):
@@ -119,15 +156,14 @@ def check_for_update(session, silent_if_no_update=True, on_no_update=None):
                     on_no_update()
 
         session.openWithCallback(cb, MessageBox, msg, MessageBox.TYPE_YESNO)
-
     else:
         log_debug("already up to date")
         if not silent_if_no_update:
             session.open(
                 MessageBox,
-                "\u2705 You are using the latest version.\n\n"
-                "Version: %s" % PLUGIN_VERSION,
-                MessageBox.TYPE_INFO, timeout=5
+                "You are using the latest version.\n\nPomBiss v%s" % PLUGIN_VERSION,
+                MessageBox.TYPE_INFO,
+                timeout=5
             )
         elif on_no_update:
             on_no_update()
@@ -135,24 +171,25 @@ def check_for_update(session, silent_if_no_update=True, on_no_update=None):
 
 def _do_update(session):
     log_debug("=== UPDATE STARTED ===")
-
     try:
         if os.path.exists(RESTART_FLAG):
             os.remove(RESTART_FLAG)
-    except:
+    except Exception:
         pass
-
     try:
         open(FROM_PLUGIN_FLAG, "w").close()
         log_debug("Marker created: %s" % FROM_PLUGIN_FLAG)
-    except:
+    except Exception:
         pass
 
     cmd = "wget -q --no-check-certificate %s -O - | /bin/sh" % INSTALLER_URL
-
     log_debug("Executing: %s" % cmd)
+    guard = {"ran": False}
 
     def console_finished(*args):
+        if guard["ran"]:
+            return
+        guard["ran"] = True
         log_debug("=== Console finished ===")
         _check_restart_flag(session)
 
@@ -160,62 +197,48 @@ def _do_update(session):
         session.openWithCallback(
             console_finished,
             Console,
-            title="PomBiss Update",
+            title="PomBiss Live Update",
             cmdlist=[cmd],
-            finishedCallback=console_finished,
-            closeOnSuccess=False
+            closeOnSuccess=True
         )
-        log_debug("Console opened")
     except Exception as e:
-        import traceback
         log_debug("Console open error: %s" % str(e))
-        log_debug(traceback.format_exc())
         session.open(
             MessageBox,
-            "\u274C Console error: %s" % str(e),
-            MessageBox.TYPE_ERROR, timeout=8
+            "Update Console error:\n%s" % str(e),
+            MessageBox.TYPE_ERROR,
+            timeout=8
         )
 
 
 def _check_restart_flag(session):
     log_debug("=== checking restart flag ===")
-
     if os.path.exists(RESTART_FLAG):
-        log_debug("RESTART FLAG FOUND -> TryQuitMainloop, 3")
-
+        log_debug("RESTART FLAG FOUND -> TryQuitMainloop(3)")
         try:
             os.remove(RESTART_FLAG)
-        except:
+        except Exception:
             pass
-
         session.open(
             MessageBox,
-            "\u2705 Update installed successfully!\n\n"
-            "\U0001F504 Enigma2 will now restart.",
+            "Update installed successfully!\n\nEnigma2 will restart in 3 seconds...",
             MessageBox.TYPE_INFO,
             timeout=3
         )
 
         def do_restart():
-            log_debug("Calling TryQuitMainloop(3)")
             try:
                 session.open(TryQuitMainloop, 3)
             except Exception as e:
                 log_debug("TryQuitMainloop error: %s" % str(e))
 
         t = eTimer()
-        try:
-            t.timeout.connect(do_restart)
-        except:
-            t.callback.append(do_restart)
-        _active_timers.append(t)
-        t.start(3500, True)
-
+        _start_timer(t, 3200, True, do_restart)
     else:
-        log_debug("no restart flag -> showing result")
+        log_debug("no restart flag -> showing warning")
         session.open(
             MessageBox,
-            "\u26A0 Update finished but no restart flag found.\n\n"
+            "Update finished, please restart Enigma2 GUI manually if needed.\n\n"
             "Check /tmp/pombiss_install.log for details.",
             MessageBox.TYPE_WARNING,
             timeout=8
