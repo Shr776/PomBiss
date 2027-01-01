@@ -106,6 +106,15 @@ picon/bar_green.png
 picon/bar_red.png
 picon/bar_yellow.png
 picon/bg_panel.png
+picon/bg_panel_crimson.png
+picon/bg_panel_gold.png
+picon/bg_panel_graphite.png
+picon/bg_panel_jade.png
+picon/bg_panel_lime.png
+picon/bg_panel_rose.png
+picon/bg_panel_sunset.png
+picon/bg_panel_turquoise.png
+picon/bg_panel_violet.png
 fonts/ChakraPetch-Bold.ttf
 FALLBACK_EOF
 fi
